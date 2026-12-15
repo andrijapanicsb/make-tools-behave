@@ -111,6 +111,8 @@ Exit code `3010` means success, with a reboot needed to finish.
 
 Which run paths and commands were part of these tests: [docs/running.md](docs/running.md#tested).
 
+**What's next: applied insanity.** I am now testing every Windows release of VMware Tools I could get: more than 50 versions, from 10.0 to 13.1.10, each from a clean install. First on Windows Server 2019, where the removal fails. After that, as time allows, other Windows Server versions and possibly Windows 10 and 11. Results will be added here as they come in.
+
 ## Quick start inside Windows
 
 > [!IMPORTANT]
