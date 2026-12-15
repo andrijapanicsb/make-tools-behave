@@ -2,6 +2,8 @@
 
 This guide is for someone who has not done this before. It covers one VM, working inside Windows. Every command can be copied and pasted.
 
+**What the fix does.** When VMware Tools was installed, Windows kept a copy of its installer package on the VM. This copy is called the *cached MSI*, and the uninstall runs from it. VMware's own uninstall steps (*custom actions*) run code that is stored inside that package, and that code crashes off VMware. The fix script changes a few bytes of that code. Then you run the normal uninstall yourself.
+
 **What you will do:**
 
 1. Open PowerShell as Administrator.
@@ -15,10 +17,11 @@ It takes about 15 minutes. The uninstall itself can take a few minutes and shows
 
 **Before you start:**
 
-- The VM has already been migrated (to KVM, Proxmox, CloudStack, Hyper-V or similar), and it boots and has network on the new platform with that platform's drivers. This guide does not cover drivers.
+- The VM has already been migrated (to KVM, Proxmox, CloudStack, Hyper-V or similar), and it boots and has network on the new platform with that platform's drivers. This guide does not cover drivers. I tested the fix on KVM (Proxmox VE) only; see [Tested](../README.md#tested).
 - **Take a snapshot or backup of the VM.** If anything goes wrong you can go back.
 - You need an account with Administrator rights in Windows.
 - If you have many VMs, do one first and check the result before doing the rest.
+- If the VM has a policy that allows only signed software (for example AppLocker or Windows Defender Application Control), check with whoever manages it first. The fix breaks VMware's signature on the cached installer package. I have not tested the fix with such a policy.
 
 Not sure whether this is the right approach for you? See [Which approach should I use?](choosing.md)
 
@@ -113,7 +116,7 @@ Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\UserDat
 
 ## Step 4. Run the fix
 
-### 4a. Test run (changes nothing)
+### 4a. Test run (the installer is not changed)
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File C:\vmtools-fix\scripts\Fix-VMwareToolsUninstall.ps1 -DryRun
@@ -133,8 +136,11 @@ Good output looks like this. Each line starts with the time in UTC. `<version>` 
 What to look for:
 
 - The `product:` line shows the VMware Tools version and the `package` (the cached `.msi`) that will be patched.
-- The `MSI` line ends with **`found (dry run)`**. This means the script found the instructions to patch. Nothing was written.
+- The `MSI` line ends with **`found (dry run)`**. This means the script found the instructions to patch. The installer was not changed. Only the script's own log file was written.
 - In a test run, `done: 1 file(s) changed` means one file *would* be changed.
+- The three numbers count the embedded copies of VMware's DLLs that contain the instructions (`DLL stream(s)`), the instructions to replace (`site(s)`), and the bytes to write. In my tests they were 8, 38 and 132 for Tools 11.3.5, and 8, 33 and 106 for Tools 13.1.10. Your numbers can differ. [More about the report](running.md#reading-the-patch-report).
+
+If the `MSI` line ends with `nothing to patch (already fixed, or no VMware custom-action DLLs)` on this first run, stop here. It means the script did not recognise the code in this package. See the table in "If something goes wrong".
 
 ### 4b. Real run
 
@@ -157,7 +163,18 @@ What to look for:
 - The last line starts with **`done: 1 file(s) changed`**.
 - A backup of the original file was saved as `C:\Windows\Temp\vmtools-uninstall-fix-backup\<name>.msi.orig`.
 
-If you run this command again, it reports `nothing to patch (already fixed, or no VMware custom-action DLLs)` and `done: 0 file(s) changed, 0 site(s)`. That is normal. It is safe to run the script more than once.
+The script's exit code does not show a failure: it is 0 even if the script could not patch a file. So read the lines above. If you see `NOT patched` or `ERROR`, stop and see "If something goes wrong".
+
+**Optional check.** VMware signs its installer package. The fix breaks that signature, and the backup keeps it. Use your own file name from the `package` part of the output:
+
+```powershell
+Get-AuthenticodeSignature C:\Windows\Installer\1a2b3c.msi, C:\Windows\Temp\vmtools-uninstall-fix-backup\1a2b3c.msi.orig |
+    Select-Object Status, Path
+```
+
+In my tests, the patched package showed `HashMismatch` and the backup showed `Valid`. Windows Installer still used the patched package for the uninstall.
+
+If you run the fix command again, it reports `nothing to patch (already fixed, or no VMware custom-action DLLs)` and `done: 0 file(s) changed, 0 site(s)`. That is normal after a successful run. It is safe to run the script more than once.
 
 ---
 
@@ -180,8 +197,8 @@ if (@($tools).Count -ne 1) {
 
 This runs the normal VMware Tools uninstall, the same as:
 
-```
-msiexec /x {product-code} /quiet /norestart REBOOT=ReallySuppress /l*v C:\Windows\Temp\vmtools-uninstall.log
+```powershell
+msiexec /x '{product-code}' /quiet /norestart REBOOT=ReallySuppress /l*v C:\Windows\Temp\vmtools-uninstall.log | Out-Null; $LASTEXITCODE
 ```
 
 It runs without any window (`/quiet`), does not restart the VM by itself (`/norestart REBOOT=ReallySuppress`), and writes a detailed log to `C:\Windows\Temp\vmtools-uninstall.log`. Wait until `Exit code:` is printed. This can take a few minutes.
@@ -207,9 +224,12 @@ Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
                  'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' |
     Where-Object DisplayName -eq 'VMware Tools'
 Get-Service VMTools -ErrorAction SilentlyContinue
+Test-Path 'C:\Program Files\VMware\VMware Tools'
 ```
 
-If VMware Tools is gone, **both commands print nothing**.
+The last command checks the default program folder. If the `location` in the output of step 4 was different, use that folder instead.
+
+If VMware Tools is gone, **the first two commands print nothing, and the last one prints `False`**. This means the VMware Tools product entry, its main service and its program folder are gone. These are the checks I used in my tests. I did not audit every driver package, device and registry key after the removal. For a large migration, compare a few VMs against a list taken before the migration.
 
 You can also check in **Programs and Features** (press **Win + R**, type `appwiz.cpl`, press Enter): **VMware Tools** should no longer be in the list.
 
@@ -228,14 +248,34 @@ The folder `C:\vmtools-fix\` can now be deleted. You can keep the backup in `C:\
   Select-String -Path C:\Windows\Temp\vmtools-uninstall.log -Pattern 'Return value 3' -Context 20,0
   ```
 
+  When this bug stops the uninstall, the lines just before `Return value 3` name a VMware custom action, for example `CustomAction VM_LogStart returned actual error code 1603`.
+- The Windows Application event log. A crash of VMware's uninstall code shows up as event 1000 for `MsiExec.exe`, with a faulting module named `MSI*.tmp` and exception code `0xc0000096`. To list such events:
+
+  ```powershell
+  Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000 } -MaxEvents 50 -ErrorAction SilentlyContinue |
+      Where-Object Message -match 'MsiExec\.exe' |
+      Format-List TimeCreated, Message
+  ```
+
+  Windows Installer also writes event 1034 at the end of a removal. Its text says "Windows Installer removed the product" even when the removal failed. Read the number at the end: `Removal success or error status: 0` means success, `1603` means it failed. To list these events:
+
+  ```powershell
+  Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'MsiInstaller'; Id = 1034 } -MaxEvents 5 -ErrorAction SilentlyContinue |
+      Format-List TimeCreated, Message
+  ```
+
 **Messages from the fix script**
 
 | Message | Meaning and what to do |
 |---|---|
 | `VMware Tools is not installed (no MSI product named "VMware Tools"): nothing to do` | The script did not find VMware Tools. If step 3 does show VMware Tools, check that the PowerShell window is elevated (title starts with **Administrator:**) and run the script again. |
 | `cached MSI package not found` | Windows no longer has the cached installer file for VMware Tools. The fix needs that file, so it cannot help here. Restoring a missing cached package is outside the scope of this guide. |
-| `nothing to patch (already fixed, or no VMware custom-action DLLs)` | The file was already patched earlier. Continue with step 5. |
+| `nothing to patch (already fixed, or no VMware custom-action DLLs)` | The script found none of the instructions it looks for. If you already ran the fix on this VM, that is expected: continue with step 5. If this is the first run, the script did not recognise the code in this VMware Tools build, and the fix cannot help with it. You can still try the normal uninstall (step 5). If that fails, please open an issue with the `product:` line. |
 | `... NOT patched: ...` or `ERROR <file>: <message>` | The file could not be read or written. Read the message. A common cause is a PowerShell window that is not elevated. |
+
+**The uninstall still fails after the fix**
+
+Look in the Application event log (command above) for a new `MsiExec.exe` crash with `0xc0000096`. If there is one, the fix did not cover that code: please open an issue with the event text and the `product:` line. If there is none, the uninstall failed for another reason. The lines before the first `Return value 3` in the uninstall log usually name the step.
 
 **Undo the fix**
 
@@ -245,11 +285,11 @@ The script copied the original file to the backup folder before changing it. To 
 Copy-Item C:\Windows\Temp\vmtools-uninstall-fix-backup\1a2b3c.msi.orig C:\Windows\Installer\1a2b3c.msi -Force
 ```
 
-Undo only matters before the uninstall. Once VMware Tools has been uninstalled, there is nothing left to undo.
+Undo only matters before the uninstall. It puts back the original installer file. It does not reverse an uninstall that has already run, fully or in part. For that, restore the VM from your snapshot.
 
 **Running it again**
 
-The script is safe to run again. It only changes instructions that have not been changed yet, and it never overwrites an existing backup, so the backup always holds the original file.
+The script is safe to run again. It only changes instructions that have not been changed yet. It never overwrites an existing backup, so the backup holds the file as it was before the first run.
 
 If you cannot solve the problem, restore the VM from the snapshot you took before you started.
 

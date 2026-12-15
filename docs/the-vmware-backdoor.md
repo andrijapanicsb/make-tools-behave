@@ -28,20 +28,62 @@ that vCenter shows.
 
 ## Why it crashes off VMware, and why that is the bug
 
-`in` and `out` are **privileged instructions**. A normal user-mode program is not allowed to access I/O ports. On real
-hardware, or on KVM or Hyper-V, the CPU sees a ring 3 program attempting I/O and raises a fault. Windows reports
-**0xC0000096, STATUS_PRIVILEGED_INSTRUCTION**, and the process ends.
+`in` and `out` are **privileged instructions**. A normal user-mode (ring 3) program is not allowed to access I/O ports.
+On real hardware the CPU sees a ring 3 program attempting I/O and raises a fault. Windows reports **0xC0000096,
+STATUS_PRIVILEGED_INSTRUCTION**, and the program ends, unless it handles that exception.
 
-On VMware it does not fault, because the hypervisor deliberately allows that port access from user mode. Without
-VMware, the instruction is simply not permitted.
+On VMware it does not fault, because the hypervisor deliberately allows that port access from user mode and answers. On
+the KVM hosts where I tested, nothing answered and the instruction faulted, as it does on real hardware. I have not
+tested Hyper-V or other hypervisors.
 
-In the uninstaller, the instruction that crashes is often the one that asks **"am I on VMware?"** (command `0x0A`,
-GETVERSION). The check that decides whether it is safe to talk to VMware is itself the unsafe operation. It faults
-instead of returning "no".
+The bug is that VMware's uninstaller code makes this call with no exception handler around it. So the fault does not
+come back as "no answer". It ends the helper process that runs the custom action (a VMware step in the Windows Installer
+sequence).
+
+### Which call crashes depends on the Tools version
+
+Seen live on Windows Server 2019 on KVM. The custom action and the fault offset come from the Application event log
+(event 1000: `MsiExec.exe`, module `MSI*.tmp`, exception code `0xc0000096`). The backdoor command comes from the
+registers in a crash dump for 11.3.5, and from the disassembly at the same fault offset for the other three versions.
+
+| VMware Tools | Custom action | Fault offset in the DLL | Backdoor command (`ECX`) | What the call does |
+|---|---|---|---|---|
+| 11.3.5 | `VM_LogStart` | `0xeff2f` | `0x1E`: open a GuestRPC channel | First step of a request to the host for its log setting (`guest.log.state`) |
+| 12.0.0 | `VM_LogStart` | `0x1022af` | `0x1E`: open a GuestRPC channel | Same as 11.3.5 |
+| 12.5.6 | `VM_CheckRequirements` | `0xfe6ef` | `0x0A`: GETVERSION | Asks which VMware version it runs on: the **"am I on VMware?"** check itself |
+| 13.1.10 | `VM_CheckRequirements` | `0xffc8f` | `0x0A`: GETVERSION | Same as 12.5.6 |
+
+In 12.5.6 and 13.1.10, the check that decides whether it is safe to talk to VMware is itself the unsafe operation. It
+faults instead of returning "no". In 11.3.5 and 12.0.0 the crash comes earlier, in the logging step, before that check
+runs.
+
+If your event log shows this crash at one of these offsets, with the matching Tools version, it is the same bug. Other
+Tools versions have other offsets.
+
+### VMware knew how to make the call safely
 
 A safe check exists: `CPUID` leaf `0x40000000` returns the string "VMwareVMware" and never faults. VMware's own code
-has a function, `VmCheck_IsVirtualWorld`, that runs the CPUID check first, inside a guard. The uninstaller's crashing
-path does not use it; it calls the raw backdoor directly, without a guard.
+has a function, `VmCheck_IsVirtualWorld`, that runs the CPUID check first, inside a guard. The crashing paths do not use
+it; they call the raw backdoor directly, without a guard.
+
+The exception tables in the DLLs show which calls VMware protected. Each of these versions guards one of the two custom
+actions, but not the other. This comes from static analysis (reading the DLLs without running them), and it matches
+the crashes seen live:
+
+| VMware Tools | `VM_LogStart` | `VM_CheckRequirements` |
+|---|---|---|
+| 11.3.5, 12.0.0 | ❌ no guard: goes straight to the host log query | ✅ probes inside a guard that catches CPU faults |
+| 12.5.6, 13.1.10 | ✅ probes inside a guard first, and skips host logging off VMware | ❌ no guard around the version query |
+
+In the decompiled 13.1.10 code, `VM_CheckRequirements` skips the careful check during a removal. It logs "Inside a VM or
+possibly uninstalling from outside of a VM." and then makes the unguarded version query.
+
+### Why the removal failed only on Windows Server 2019 in my tests
+
+Seen live: on Windows Server 2019, Windows Installer turns the crashed custom action into error 1603 and cancels the
+removal. On Windows Server 2016, 2022 and 2025, the same crash is in the Application event log, but Windows Installer
+counts the step as done and the removal completes. I have not traced the reason inside Windows. It does not change the
+fix.
 
 ## Is it a security backdoor?
 
@@ -92,7 +134,44 @@ it were not.
 ## What the disassembly shows
 
 In the disassembly, the crashing stub loads EAX="VMXh", DX=0x5658, ECX=command, and executes `in eax,dx`. For Tools
-13.1.10 the failing call is ECX=`0x0A` (GETVERSION, "am I on VMware?"). For 11.3.5 it is ECX=`0x1E`, which opens an RPC
-channel to send the install log to the host. The fix replaces the `in` with an instruction that returns 0xFFFFFFFF.
-The guest then gets the same answer a non-VMware machine gives ("no VMware here"), and VMware's own "not on VMware"
-path runs instead of crashing.
+13.1.10 the failing call is ECX=`0x0A` (GETVERSION, "am I on VMware?"). For 11.3.5 it is ECX=`0x1E`, which opens a
+GuestRPC channel to the host, as part of a request for the host's log setting. The fix replaces the `in` and the
+instruction before it with code of the same total length that returns 0xFFFFFFFF. The guest then gets the same answer a non-VMware machine gives
+("no VMware here"), and VMware's own "not on VMware" path runs instead of crashing. The exact bytes for each kind of
+site are in the [README](../README.md#what-the-fix-changes).
+
+## How the scripts choose what to change
+
+An MSI file is an OLE compound file: a small file system inside one file. Each embedded file in it is a **stream**. The
+custom-action DLLs are streams. Both scripts, `Fix-VMwareToolsUninstall.ps1` and `vmtfix.py`, use the same rules:
+
+1. They read every stream at or above the compound file's mini-stream cutoff (normally 4,096 bytes). Smaller streams
+   are stored separately (in the "mini stream") and are not scanned.
+2. They keep only streams that start with `MZ`, the mark of a Windows program (PE image).
+3. They skip native images (PE subsystem 1), which is how kernel drivers are built.
+4. They search only the sections marked as executable code for the byte patterns of the four kinds of site.
+5. They map each match back to its position in the MSI file and change those bytes in place. The MSI tables, the order
+   of the uninstall steps and the file size stay the same.
+
+The PowerShell script finds the cached MSI of the installed VMware Tools, keeps a backup, and changes the file in place.
+`vmtfix.py` only reports, unless you add `--write`. Then it writes a separate `FILE.fixed` and leaves the original as it
+is. For a single EXE or DLL, it also lists any backdoor-like instruction left after the patch (`LEFT`), and with
+`--write` it recomputes the PE header checksum. For the same MSI, both scripts give byte-identical results: I checked
+this on the 11.3.5 and 13.1.10 packages (equal SHA-256).
+
+**Limits of this method:**
+
+- A pattern match finds a sequence of bytes. It does not prove what the code does in every release.
+- There is no allow-list. Every embedded program with a match is patched, whatever its name or build. The DLL names in
+  this documentation describe the packages I examined.
+- If no pattern matches, the PowerShell script logs `nothing to patch (already fixed, or no VMware custom-action DLLs)`.
+  After an earlier patch run, that is expected. On a first run, it means the patterns do not fit this build. Do not
+  assume that the file is already fixed. In my tests, `Get-AuthenticodeSignature` showed `Valid` for an unpatched
+  VMware Tools MSI and `HashMismatch` for a patched one.
+
+**How I checked the patterns** (static analysis and emulation, not live tests):
+
+- In the custom-action DLLs I examined (29 distinct files), a disassembler listed 3 to 5 real I/O instructions per DLL
+  before the patch, and none after it.
+- For the four versions with a live crash, an emulator run of VMware's own functions stopped at the same offset as the
+  live crash. The patched functions returned without any I/O instruction.
